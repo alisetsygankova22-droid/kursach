@@ -1,0 +1,33 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    match /card_logins/{cardId} {
+      allow get: if true;
+      allow list: if false;
+      allow create, update, delete: if signedIn();
+    }
+
+    match /users/{userId} {
+      allow get: if true;
+      allow list: if signedIn();
+      allow create: if signedIn();
+      allow update: if signedIn();
+      allow delete: if false;
+    }
+
+    match /attendance/{attendanceId} {
+      allow read: if true;
+      allow create, update: if signedIn();
+      allow delete: if false;
+    }
+
+    match /teacher_schedules/{scheduleId} {
+      allow read, create, update, delete: if signedIn();
+    }
+  }
+}
