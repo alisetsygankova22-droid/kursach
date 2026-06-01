@@ -1,14 +1,880 @@
+import 'dart:async';
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:nfc_manager/nfc_manager.dart';
 import 'firebase_options.dart';
 import 'package:flutter/services.dart';
 
 const String teacherSecret = "PROF123";
 const String inspectorSecret = "BOSS777";
+const String backendBaseUrl = 'https://rfict.up.railway.app';
 final DateTime semesterStartDate = DateTime(DateTime.now().year, 2, 9);
+
+class RegisterStudentRequest {
+  RegisterStudentRequest({
+    required this.fullname,
+    required this.email,
+    required this.password,
+    required this.course,
+    required this.group,
+    required this.uid,
+  });
+
+  final String fullname;
+  final String email;
+  final String password;
+  final int course;
+  final String group;
+  final String uid;
+
+  Map<String, dynamic> toJson() => {
+        'fullname': fullname,
+        'email': email,
+        'password': password,
+        'course': course,
+        'group': group,
+        'uid': uid,
+      };
+}
+
+class LoginRequest {
+  LoginRequest({required this.email, required this.password});
+
+  final String email;
+  final String password;
+
+  Map<String, dynamic> toJson() => {
+        'email': email,
+        'password': password,
+      };
+}
+
+class AuthTokenResponse {
+  AuthTokenResponse({
+    required this.accessToken,
+    required this.refreshToken,
+    required this.tokenType,
+    required this.expiresAt,
+    required this.refreshExpiresAt,
+    required this.expiresIn,
+    required this.refreshExpiresIn,
+    required this.userId,
+    required this.email,
+    required this.role,
+  });
+
+  final String accessToken;
+  final String refreshToken;
+  final String tokenType;
+  final DateTime expiresAt;
+  final DateTime refreshExpiresAt;
+  final int expiresIn;
+  final int refreshExpiresIn;
+  final int userId;
+  final String email;
+  final String role;
+
+  factory AuthTokenResponse.fromJson(Map<String, dynamic> json) {
+    return AuthTokenResponse(
+      accessToken: json['access_token'] as String,
+      refreshToken: json['refresh_token'] as String,
+      tokenType: json['token_type'] as String? ?? 'Bearer',
+      expiresAt: DateTime.parse(json['expires_at'] as String).toUtc(),
+      refreshExpiresAt:
+          DateTime.parse(json['refresh_expires_at'] as String).toUtc(),
+      expiresIn: json['expires_in'] as int? ?? 0,
+      refreshExpiresIn: json['refresh_expires_in'] as int? ?? 0,
+      userId: json['user_id'] as int,
+      email: json['email'] as String,
+      role: json['role'] as String,
+    );
+  }
+}
+
+class ErrorResponse {
+  ErrorResponse({required this.status, required this.error, this.message});
+
+  final int status;
+  final String error;
+  final String? message;
+
+  factory ErrorResponse.fromJson(int status, Map<String, dynamic> json) {
+    return ErrorResponse(
+      status: status,
+      error: json['error']?.toString() ?? 'HTTP $status',
+      message: json['message']?.toString(),
+    );
+  }
+}
+
+class AuthApiException implements Exception {
+  AuthApiException(this.error);
+
+  final ErrorResponse error;
+
+  @override
+  String toString() => error.message ?? error.error;
+}
+
+String userFacingError(Object error) {
+  if (error is AuthApiException) return error.toString();
+  if (error is DioException) {
+    final status = error.response?.statusCode;
+    if (status == null) {
+      return 'Не удалось подключиться к серверу. Проверьте интернет.';
+    }
+    return 'Ошибка запроса: HTTP $status';
+  }
+  return error.toString().replaceFirst('Exception: ', '');
+}
+
+String userFacingNfcError(Object error) {
+  final text = error.toString().toLowerCase();
+  if (text.contains('disabled') ||
+      text.contains('not available') ||
+      text.contains('unavailable') ||
+      text.contains('nfc')) {
+    return 'NFC недоступен или выключен. Включите NFC в настройках телефона и попробуйте снова.';
+  }
+  if (text.contains('session') || text.contains('already')) {
+    return 'Сканер NFC уже был запущен. Попробуйте ещё раз.';
+  }
+  return 'Ошибка NFC. Проверьте, что NFC включён, и попробуйте снова.';
+}
+
+Future<void> stopNfcQuietly() async {
+  try {
+    await NfcManager.instance.stopSession();
+  } on Object {
+    // NFC session may already be closed.
+  }
+}
+
+class TokenStore {
+  static const FlutterSecureStorage _storage = FlutterSecureStorage();
+  static const String _storageVersion = 'jwt-rotation-v1';
+  static String? accessToken;
+  static String? refreshToken;
+  static DateTime? expiresAt;
+  static DateTime? refreshExpiresAt;
+  static String? email;
+  static String? role;
+  static int? userId;
+
+  static Future<void> init() async {
+    final version = await _storage.read(key: 'auth_storage_version');
+    if (version != _storageVersion) {
+      await clear();
+      await _storage.write(key: 'auth_storage_version', value: _storageVersion);
+      return;
+    }
+
+    accessToken = await _storage.read(key: 'access_token');
+    refreshToken = await _storage.read(key: 'refresh_token');
+    role = await _storage.read(key: 'role');
+    email = await _storage.read(key: 'email');
+
+    final userIdText = await _storage.read(key: 'user_id');
+    userId = userIdText == null ? null : int.tryParse(userIdText);
+
+    final expiresAtText = await _storage.read(key: 'expires_at');
+    expiresAt = expiresAtText == null
+        ? null
+        : DateTime.tryParse(expiresAtText)?.toUtc();
+
+    final refreshExpiresAtText = await _storage.read(key: 'refresh_expires_at');
+    refreshExpiresAt = refreshExpiresAtText == null
+        ? null
+        : DateTime.tryParse(refreshExpiresAtText)?.toUtc();
+  }
+
+  static bool isAccessTokenAlive() {
+    final token = accessToken;
+    final expiry = expiresAt;
+    if (token == null || expiry == null) return false;
+
+    return DateTime.now().toUtc().isBefore(
+          expiry.subtract(const Duration(seconds: 45)),
+        );
+  }
+
+  static bool isRefreshTokenAlive() {
+    final token = refreshToken;
+    final expiry = refreshExpiresAt;
+    if (token == null || expiry == null) return false;
+
+    return DateTime.now().toUtc().isBefore(
+          expiry.subtract(const Duration(seconds: 45)),
+        );
+  }
+
+  static bool isTokenAlive() => isAccessTokenAlive();
+
+  static Future<void> save(AuthTokenResponse response) async {
+    accessToken = response.accessToken;
+    refreshToken = response.refreshToken;
+    expiresAt = response.expiresAt;
+    refreshExpiresAt = response.refreshExpiresAt;
+    email = response.email;
+    role = response.role;
+    userId = response.userId;
+
+    await _storage.write(key: 'access_token', value: response.accessToken);
+    await _storage.write(key: 'refresh_token', value: response.refreshToken);
+    await _storage.write(
+        key: 'expires_at', value: response.expiresAt.toIso8601String());
+    await _storage.write(
+        key: 'refresh_expires_at',
+        value: response.refreshExpiresAt.toIso8601String());
+    await _storage.write(key: 'role', value: response.role);
+    await _storage.write(key: 'email', value: response.email);
+    await _storage.write(key: 'user_id', value: response.userId.toString());
+    await _storage.write(key: 'auth_storage_version', value: _storageVersion);
+  }
+
+  static Future<void> clear() async {
+    accessToken = null;
+    refreshToken = null;
+    expiresAt = null;
+    refreshExpiresAt = null;
+    email = null;
+    role = null;
+    userId = null;
+
+    await _storage.delete(key: 'access_token');
+    await _storage.delete(key: 'refresh_token');
+    await _storage.delete(key: 'expires_at');
+    await _storage.delete(key: 'refresh_expires_at');
+    await _storage.delete(key: 'role');
+    await _storage.delete(key: 'email');
+    await _storage.delete(key: 'user_id');
+  }
+
+  static String? get authorizationHeader {
+    final token = accessToken;
+    if (token == null) return null;
+    return 'Bearer $token';
+  }
+}
+
+class LocalCardEmailStore {
+  static const MethodChannel _channel =
+      MethodChannel('student_attendance/local_store');
+  static final Map<String, String> _memoryFallback = {};
+
+  static String _key(String uid) => 'student_card_email_$uid';
+
+  static Future<void> saveEmailForUid(String uid, String email) async {
+    _memoryFallback[_key(uid)] = email;
+    try {
+      await _channel.invokeMethod('setString', {
+        'key': _key(uid),
+        'value': email,
+      });
+    } on MissingPluginException {
+      // Non-Android fallback for development only.
+    }
+  }
+
+  static Future<String?> emailForUid(String uid) async {
+    try {
+      final value = await _channel.invokeMethod<String>('getString', {
+        'key': _key(uid),
+      });
+      return value ?? _memoryFallback[_key(uid)];
+    } on MissingPluginException {
+      return _memoryFallback[_key(uid)];
+    }
+  }
+}
+
+class StudentAttendanceRecord {
+  StudentAttendanceRecord({
+    required this.sessionId,
+    required this.room,
+    required this.source,
+    required this.subject,
+    required this.course,
+    required this.group,
+    required this.pair,
+    required this.lessonType,
+    required this.teacher,
+    required this.date,
+    required this.present,
+    this.startedAt,
+    this.finishedAt,
+    this.scannedAt,
+  });
+
+  final String sessionId;
+  final String room;
+  final String source;
+  final String subject;
+  final String course;
+  final String group;
+  final String pair;
+  final String lessonType;
+  final String teacher;
+  final String date;
+  final bool present;
+  final DateTime? startedAt;
+  final DateTime? finishedAt;
+  final DateTime? scannedAt;
+
+  factory StudentAttendanceRecord.fromJson(Map<String, dynamic> json) {
+    return StudentAttendanceRecord(
+      sessionId: json['session_id']?.toString() ?? '-',
+      room: json['room']?.toString() ?? '-',
+      source: json['source']?.toString() ?? '-',
+      subject: json['subject']?.toString() ?? '-',
+      course: json['course']?.toString() ?? '-',
+      group: json['group']?.toString() ?? '-',
+      pair: json['pair']?.toString() ?? '-',
+      lessonType: json['lesson_type']?.toString() ?? '-',
+      teacher: json['teacher']?.toString() ?? '-',
+      date: json['date']?.toString() ?? '-',
+      present: json['present'] == true,
+      startedAt: _parseUtcDate(json['started_at']),
+      finishedAt: _parseUtcDate(json['finished_at']),
+      scannedAt: _parseUtcDate(json['scanned_at']),
+    );
+  }
+
+  static DateTime? _parseUtcDate(dynamic value) {
+    if (value == null) return null;
+    return DateTime.tryParse(value.toString())?.toLocal();
+  }
+}
+
+class StudentAttendanceSummary {
+  StudentAttendanceSummary({
+    required this.totalSessions,
+    required this.presentCount,
+    required this.absentCount,
+    required this.attendancePercent,
+  });
+
+  final int totalSessions;
+  final int presentCount;
+  final int absentCount;
+  final num attendancePercent;
+
+  factory StudentAttendanceSummary.fromJson(Map<String, dynamic> json) {
+    return StudentAttendanceSummary(
+      totalSessions: _intFromJson(json['total_sessions']),
+      presentCount: _intFromJson(json['present_count']),
+      absentCount: _intFromJson(json['absent_count']),
+      attendancePercent: _numFromJson(json['attendance_percent']),
+    );
+  }
+
+  static int _intFromJson(dynamic value) {
+    if (value is int) return value;
+    return int.tryParse(value?.toString() ?? '') ?? 0;
+  }
+
+  static num _numFromJson(dynamic value) {
+    if (value is num) return value;
+    return num.tryParse(value?.toString() ?? '') ?? 0;
+  }
+}
+
+class StudentAttendanceResponse {
+  StudentAttendanceResponse({
+    required this.status,
+    required this.studentId,
+    required this.summary,
+    required this.records,
+  });
+
+  final String status;
+  final int studentId;
+  final StudentAttendanceSummary summary;
+  final List<StudentAttendanceRecord> records;
+
+  factory StudentAttendanceResponse.fromJson(Map<String, dynamic> json) {
+    final rawRecords =
+        json['records'] is List ? json['records'] as List : const [];
+    return StudentAttendanceResponse(
+      status: json['status']?.toString() ?? '',
+      studentId: StudentAttendanceSummary._intFromJson(json['student_id']),
+      summary: StudentAttendanceSummary.fromJson(
+        json['summary'] is Map
+            ? Map<String, dynamic>.from(json['summary'] as Map)
+            : const {},
+      ),
+      records: rawRecords
+          .whereType<Map>()
+          .map((item) =>
+              StudentAttendanceRecord.fromJson(Map<String, dynamic>.from(item)))
+          .toList(),
+    );
+  }
+}
+
+class TeacherSubject {
+  TeacherSubject({
+    required this.id,
+    required this.name,
+  });
+
+  final String id;
+  final String name;
+
+  factory TeacherSubject.fromJson(Map<String, dynamic> json) {
+    return TeacherSubject(
+      id: json['name']?.toString() ?? '',
+      name: json['name']?.toString() ?? '',
+    );
+  }
+}
+
+class AdminUser {
+  AdminUser({
+    required this.id,
+    required this.email,
+    required this.role,
+    required this.isActive,
+  });
+
+  final int id;
+  final String email;
+  final String role;
+  final bool isActive;
+
+  factory AdminUser.fromJson(Map<String, dynamic> json) {
+    return AdminUser(
+      id: StudentAttendanceSummary._intFromJson(json['id']),
+      email: json['email']?.toString() ?? '',
+      role: json['role']?.toString() ?? '',
+      isActive: json['is_active'] != false,
+    );
+  }
+}
+
+class AuthService {
+  AuthService() {
+    final baseUri = Uri.parse(backendBaseUrl);
+    if (baseUri.scheme != 'https') {
+      throw StateError('Backend API must use HTTPS');
+    }
+
+    dio = Dio(BaseOptions(
+      baseUrl: backendBaseUrl,
+      connectTimeout: const Duration(seconds: 20),
+      receiveTimeout: const Duration(seconds: 20),
+      contentType: Headers.jsonContentType,
+    ));
+
+    dio.interceptors.add(QueuedInterceptorsWrapper(
+      onRequest: (options, handler) {
+        if (options.extra['skipAuth'] != true &&
+            TokenStore.accessToken != null) {
+          options.headers['Authorization'] = TokenStore.authorizationHeader;
+        }
+        handler.next(options);
+      },
+      onError: (error, handler) async {
+        final statusCode = error.response?.statusCode;
+        final alreadyRetried = error.requestOptions.extra['retried'] == true;
+
+        if (statusCode == 401 &&
+            !alreadyRetried &&
+            error.requestOptions.extra['skipAuth'] != true) {
+          final refreshed = await refreshTokens();
+          if (refreshed) {
+            final retryOptions = error.requestOptions;
+            retryOptions.extra['retried'] = true;
+            retryOptions.headers['Authorization'] =
+                TokenStore.authorizationHeader;
+
+            try {
+              final response = await dio.fetch(retryOptions);
+              handler.resolve(response);
+              return;
+            } on DioException catch (retryError) {
+              handler.next(retryError);
+              return;
+            }
+          }
+
+          await TokenStore.clear();
+          _sendToLogin();
+        }
+
+        handler.next(error);
+      },
+    ));
+  }
+
+  late final Dio dio;
+
+  Future<AuthTokenResponse> registerStudent(
+      RegisterStudentRequest request) async {
+    final response = await _authPost(
+      '/auth/register/student',
+      request.toJson(),
+    );
+    return _saveTokenResponse(response);
+  }
+
+  Future<AuthTokenResponse> loginStudent(LoginRequest request) async {
+    final response = await _authPost('/auth/login', request.toJson());
+    return _saveTokenResponse(response);
+  }
+
+  Future<bool> refreshTokens() async {
+    if (!TokenStore.isRefreshTokenAlive()) {
+      await TokenStore.clear();
+      return false;
+    }
+
+    try {
+      final response = await _authPost('/auth/refresh', {
+        'refresh_token': TokenStore.refreshToken,
+      });
+      await _saveTokenResponse(response);
+      return true;
+    } on AuthApiException {
+      await TokenStore.clear();
+      return false;
+    } on DioException {
+      await TokenStore.clear();
+      return false;
+    }
+  }
+
+  Future<void> revoke() async {
+    final refresh = TokenStore.refreshToken;
+    if (refresh != null) {
+      try {
+        await _authPost('/auth/revoke', {'refresh_token': refresh});
+      } on Object {
+        // Logout must always clear local tokens even if revoke failed remotely.
+      }
+    }
+
+    await TokenStore.clear();
+  }
+
+  Future<Response<dynamic>> authenticatedGet(
+    String path, {
+    Map<String, dynamic>? queryParameters,
+  }) {
+    return dio.get(path, queryParameters: queryParameters);
+  }
+
+  Future<List<StudentAttendanceRecord>> fetchStudentAttendance({
+    String? from,
+    String? to,
+  }) async {
+    try {
+      final response = await authenticatedGet(
+        '/api/v1/student/me/attendance',
+        queryParameters: {
+          if (from != null) 'from': from,
+          if (to != null) 'to': to,
+        },
+      );
+      final data = response.data;
+      debugPrint('attendance raw json: $data');
+      if (data is! Map) {
+        debugPrint('attendance mapped records.length=0, present=[]');
+        return const [];
+      }
+      final attendanceResponse =
+          StudentAttendanceResponse.fromJson(Map<String, dynamic>.from(data));
+      final records = attendanceResponse.records;
+      debugPrint(
+        'attendance mapped records.length=${records.length}, present=${records.map((record) => record.present).toList()}',
+      );
+
+      return records;
+    } on DioException catch (e) {
+      throw _toAuthException(e);
+    }
+  }
+
+  Future<List<TeacherSubject>> fetchTeacherSubjects() async {
+    try {
+      final response = await authenticatedGet('/api/v1/subjects');
+      final data = response.data;
+      debugPrint('subjects raw json: $data');
+      final rawItems = data is Map && data['subjects'] is List
+          ? data['subjects'] as List
+          : const [];
+
+      final subjects = rawItems
+          .whereType<Map>()
+          .map((item) =>
+              TeacherSubject.fromJson(Map<String, dynamic>.from(item)))
+          .where((subject) => subject.name.isNotEmpty)
+          .toList();
+      debugPrint(
+        'subjects mapped count=${subjects.length}, names=${subjects.map((subject) => subject.name).toList()}',
+      );
+      return subjects;
+    } on DioException catch (e) {
+      throw _toAuthException(e);
+    }
+  }
+
+  Future<List<String>> fetchGroupsForCourse(String course) async {
+    try {
+      final response = await authenticatedGet(
+        '/api/v1/groups',
+        queryParameters: {'course': course},
+      );
+      final data = response.data;
+      debugPrint('groups selected course: $course');
+      debugPrint('groups raw json: $data');
+      final rawGroups = data is Map && data['groups'] is List
+          ? data['groups'] as List
+          : const [];
+
+      final groups = rawGroups
+          .whereType<Map>()
+          .map((item) => (item['name'] ?? item['id'])?.toString())
+          .whereType<String>()
+          .where((group) => group.trim().isNotEmpty)
+          .toSet()
+          .toList()
+        ..sort((a, b) => a.compareTo(b));
+      debugPrint('groups mapped count=${groups.length}, groups=$groups');
+      return groups;
+    } on DioException catch (e) {
+      throw _toAuthException(e);
+    }
+  }
+
+  Future<List<String>> fetchRooms() async {
+    try {
+      final response = await authenticatedGet('/api/v1/rooms');
+      final data = response.data;
+      debugPrint('rooms raw json: $data');
+      final rawItems = data is Map && data['rooms'] is List
+          ? data['rooms'] as List
+          : const [];
+      final rooms = rawItems
+          .whereType<Map>()
+          .map((item) => item['name']?.toString())
+          .whereType<String>()
+          .where((room) => room.trim().isNotEmpty)
+          .toList()
+        ..sort((a, b) => a.compareTo(b));
+      debugPrint('rooms mapped count=${rooms.length}, rooms=$rooms');
+      return rooms;
+    } on DioException catch (e) {
+      throw _toAuthException(e);
+    }
+  }
+
+  Future<List<String>> fetchTeachersCatalog() async {
+    try {
+      final response = await authenticatedGet('/api/v1/teachers');
+      final data = response.data;
+      debugPrint('teachers raw json: $data');
+      final rawItems = data is Map && data['teachers'] is List
+          ? data['teachers'] as List
+          : const [];
+      final teachers = rawItems
+          .whereType<Map>()
+          .map((item) => item['post_full_name']?.toString())
+          .whereType<String>()
+          .where((teacher) => teacher.trim().isNotEmpty)
+          .toList()
+        ..sort((a, b) => a.compareTo(b));
+      debugPrint(
+          'teachers mapped count=${teachers.length}, teachers=$teachers');
+      return teachers;
+    } on DioException catch (e) {
+      throw _toAuthException(e);
+    }
+  }
+
+  Future<List<AdminUser>> fetchAdminUsers({
+    String? role,
+    String? email,
+    int limit = 50,
+    int offset = 0,
+  }) async {
+    try {
+      final response = await authenticatedGet(
+        '/admin/users',
+        queryParameters: {
+          if (role != null && role.isNotEmpty) 'role': role,
+          if (email != null && email.isNotEmpty) 'email': email,
+          'limit': limit,
+          'offset': offset,
+        },
+      );
+      final data = response.data;
+      debugPrint('admin/users raw json: $data');
+      final rawItems = data is List
+          ? data
+          : data is Map && data['users'] is List
+              ? data['users'] as List
+              : data is Map && data['items'] is List
+                  ? data['items'] as List
+                  : const [];
+      final users = rawItems
+          .whereType<Map>()
+          .map((item) => AdminUser.fromJson(Map<String, dynamic>.from(item)))
+          .toList();
+      debugPrint(
+        'admin/users mapped count=${users.length}, users=${users.map((user) => '${user.id}:${user.email}:${user.role}:${user.isActive}').toList()}',
+      );
+      return users;
+    } on DioException catch (e) {
+      throw _toAuthException(e);
+    }
+  }
+
+  Future<void> createAdminUser({
+    required String email,
+    required String password,
+    required String role,
+  }) async {
+    try {
+      await dio.post('/admin/users', data: {
+        'email': email,
+        'password': password,
+        'role': role,
+      });
+    } on DioException catch (e) {
+      throw _toAuthException(e);
+    }
+  }
+
+  Future<void> updateAdminUserRole(int id, String role) async {
+    try {
+      await dio.patch('/admin/users/$id/role', data: {'role': role});
+    } on DioException catch (e) {
+      throw _toAuthException(e);
+    }
+  }
+
+  Future<void> updateAdminUserActive(int id, bool isActive) async {
+    try {
+      await dio.patch('/admin/users/$id/active', data: {'is_active': isActive});
+    } on DioException catch (e) {
+      throw _toAuthException(e);
+    }
+  }
+
+  Future<void> createAttendanceSession({
+    required TeacherSubject subject,
+    required int lesson,
+    required String room,
+    required Map<String, DateTime> scans,
+    required DateTime startedAt,
+    required DateTime finishedAt,
+  }) async {
+    try {
+      await dio.post(
+        '/api/v1/attendance/sessions',
+        data: {
+          'room': room,
+          'source': 'manual',
+          'started_at': isoWithLocalOffset(startedAt),
+          'finished_at': isoWithLocalOffset(finishedAt),
+          'data': dateKey(startedAt),
+          'scans': scans.entries
+              .map((entry) => {
+                    'card_uid': entry.key,
+                    'scanned_at': isoWithLocalOffset(entry.value),
+                  })
+              .toList(),
+        },
+      );
+    } on DioException catch (e) {
+      throw _toAuthException(e);
+    }
+  }
+
+  Future<Response<dynamic>> _authPost(
+      String path, Map<String, dynamic> data) async {
+    try {
+      return await dio.post(
+        path,
+        data: data,
+        options: Options(extra: {'skipAuth': true}),
+      );
+    } on DioException catch (e) {
+      if (e.response?.statusCode == 401) {
+        await TokenStore.clear();
+      }
+      throw _toAuthException(e);
+    }
+  }
+
+  Future<AuthTokenResponse> _saveTokenResponse(
+      Response<dynamic> response) async {
+    final data = Map<String, dynamic>.from(response.data as Map);
+    final token = AuthTokenResponse.fromJson(data);
+    if (token.tokenType.toLowerCase() != 'bearer') {
+      throw AuthApiException(ErrorResponse(
+        status: response.statusCode ?? 500,
+        error: 'Unsupported token type',
+        message: 'Backend returned unsupported token type',
+      ));
+    }
+    await TokenStore.save(token);
+    return token;
+  }
+
+  AuthApiException _toAuthException(DioException e) {
+    final data = e.response?.data;
+    final status = e.response?.statusCode ?? 500;
+    if (data is Map) {
+      return AuthApiException(
+        ErrorResponse.fromJson(status, Map<String, dynamic>.from(data)),
+      );
+    }
+
+    return AuthApiException(ErrorResponse(
+      status: status,
+      error: 'HTTP $status',
+      message: _messageForStatus(status),
+    ));
+  }
+
+  String _messageForStatus(int status) {
+    switch (status) {
+      case 400:
+        return 'Ошибка параметров или даты';
+      case 401:
+        return 'Сессия истекла, войдите снова';
+      case 403:
+        return 'Доступ разрешен только студентам';
+      case 404:
+        return 'Профиль студента не найден';
+      case 409:
+        return 'Пользователь уже существует';
+      case 500:
+        return 'Ошибка сервера';
+      default:
+        return 'Ошибка запроса';
+    }
+  }
+}
+
+final GlobalKey<NavigatorState> appNavigatorKey = GlobalKey<NavigatorState>();
+final AuthService authService = AuthService();
+
+void _sendToLogin() {
+  final navigator = appNavigatorKey.currentState;
+  if (navigator == null) return;
+
+  navigator.pushAndRemoveUntil(
+    MaterialPageRoute(builder: (context) => const WelcomeScreen()),
+    (route) => false,
+  );
+}
 
 String? extractNfcId(NfcTag tag) {
   final data = tag.data;
@@ -69,6 +935,42 @@ String readableDate(DateTime date) {
   return '$day.$month.${date.year}';
 }
 
+String readableTime(DateTime? date) {
+  if (date == null) return '-';
+  final hour = date.hour.toString().padLeft(2, '0');
+  final minute = date.minute.toString().padLeft(2, '0');
+  return '$hour:$minute';
+}
+
+String isoWithLocalOffset(DateTime value) {
+  final local = value.toLocal();
+  final offset = local.timeZoneOffset;
+  final sign = offset.isNegative ? '-' : '+';
+  final absOffset = offset.abs();
+  final offsetHours = absOffset.inHours.toString().padLeft(2, '0');
+  final offsetMinutes = (absOffset.inMinutes % 60).toString().padLeft(2, '0');
+  final date =
+      '${local.year.toString().padLeft(4, '0')}-${local.month.toString().padLeft(2, '0')}-${local.day.toString().padLeft(2, '0')}';
+  final time =
+      '${local.hour.toString().padLeft(2, '0')}:${local.minute.toString().padLeft(2, '0')}:${local.second.toString().padLeft(2, '0')}';
+  return '${date}T$time$sign$offsetHours:$offsetMinutes';
+}
+
+DateTime startOfWeek(DateTime date) {
+  final normalized = DateTime(date.year, date.month, date.day);
+  return normalized.subtract(Duration(days: normalized.weekday - 1));
+}
+
+DateTime endOfWeek(DateTime date) {
+  return startOfWeek(date).add(const Duration(days: 6));
+}
+
+DateTime? attendanceRecordDate(String value) {
+  final parsed = DateTime.tryParse(value);
+  if (parsed == null) return null;
+  return DateTime(parsed.year, parsed.month, parsed.day);
+}
+
 DateTime weekStartDate(int week) {
   return semesterStartDate.add(Duration(days: (week - 1) * 7));
 }
@@ -89,6 +991,7 @@ int currentSemesterWeek() {
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
+  await TokenStore.init();
   runApp(const AttendanceApp());
 }
 
@@ -97,11 +1000,68 @@ class AttendanceApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
+      navigatorKey: appNavigatorKey,
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
           colorScheme: ColorScheme.fromSeed(seedColor: Colors.indigo),
           useMaterial3: true),
-      home: const WelcomeScreen(),
+      home: const AuthGate(),
+    );
+  }
+}
+
+class AuthGate extends StatefulWidget {
+  const AuthGate({super.key});
+
+  @override
+  State<AuthGate> createState() => _AuthGateState();
+}
+
+class _AuthGateState extends State<AuthGate> {
+  late final Future<Widget> _initialScreen = _resolveInitialScreen();
+
+  Widget _screenForTokenRole() {
+    if (TokenStore.role == 'student') {
+      return StudentDashboard(studentId: TokenStore.userId?.toString());
+    }
+    if (TokenStore.role == 'teacher') {
+      return const TeacherDashboard();
+    }
+    if (TokenStore.role == 'admin') {
+      return const AdminDashboard();
+    }
+    return const WelcomeScreen();
+  }
+
+  Future<Widget> _resolveInitialScreen() async {
+    if (TokenStore.isAccessTokenAlive()) {
+      return _screenForTokenRole();
+    }
+
+    if (TokenStore.isRefreshTokenAlive()) {
+      final refreshed = await authService.refreshTokens();
+      if (refreshed) {
+        return _screenForTokenRole();
+      }
+    }
+
+    await TokenStore.clear();
+    return const WelcomeScreen();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return FutureBuilder<Widget>(
+      future: _initialScreen,
+      builder: (context, snapshot) {
+        if (!snapshot.hasData) {
+          return const Scaffold(
+            body: Center(child: CircularProgressIndicator()),
+          );
+        }
+
+        return snapshot.data!;
+      },
     );
   }
 }
@@ -154,17 +1114,51 @@ class _RegisterScreenState extends State<RegisterScreen> {
   final _emailController = TextEditingController();
   final _passwordController = TextEditingController();
   final _fioController = TextEditingController();
-  final _secretController = TextEditingController();
-  final _subjectController = TextEditingController();
   bool _isAgreed = false;
   bool _isPasswordVisible = false;
-  bool _isSecretVisible = false;
-  String _selectedRole = 'Студент';
   String _selectedCourse = '1';
-  String _selectedGroup = '1';
-  final Set<String> _selectedTeacherCourses = {'1'};
+  String? _selectedGroup;
+  List<String> _loadedGroups = [];
+  bool _isLoadingGroups = false;
+  bool _isRegistering = false;
+  String? _groupsError;
+  bool _groupsLoaded = false;
   String? _scannedCardId;
-  final List<String> _roles = ['Студент', 'Преподаватель', 'Проверяющий'];
+
+  @override
+  void dispose() {
+    _emailController.dispose();
+    _passwordController.dispose();
+    _fioController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadGroups() async {
+    setState(() {
+      _isLoadingGroups = true;
+      _groupsError = null;
+      _groupsLoaded = false;
+      _loadedGroups = [];
+      _selectedGroup = null;
+    });
+
+    try {
+      final groups = await authService.fetchGroupsForCourse(_selectedCourse);
+      if (!mounted) return;
+      setState(() {
+        _loadedGroups = groups;
+        _groupsLoaded = true;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _groupsError = userFacingError(e);
+        _groupsLoaded = false;
+      });
+    } finally {
+      if (mounted) setState(() => _isLoadingGroups = false);
+    }
+  }
 
   // --- УЛУЧШЕННЫЙ МЕТОД ИЗВЛЕЧЕНИЯ ID ---
   String? _extractId(NfcTag tag) {
@@ -204,113 +1198,107 @@ class _RegisterScreenState extends State<RegisterScreen> {
           content: Text('Поднесите карту к камере (задней крышке)...')),
     );
 
-    // Запускаем сессию
-    NfcManager.instance.startSession(
-      pollingOptions: {
-        NfcPollingOption.iso14443, // Стандарт для банковских карт
-        NfcPollingOption.iso15693,
-      },
-      onDiscovered: (NfcTag tag) async {
-        debugPrint("--- [NFC] Чип обнаружен! Данные: ${tag.data} ---");
+    await stopNfcQuietly();
+    try {
+      await NfcManager.instance.startSession(
+        pollingOptions: {
+          NfcPollingOption.iso14443, // Стандарт для банковских карт
+          NfcPollingOption.iso15693,
+        },
+        onDiscovered: (NfcTag tag) async {
+          debugPrint("--- [NFC] Чип обнаружен! Данные: ${tag.data} ---");
 
-        final id = _extractId(tag);
-        debugPrint("--- [NFC] Извлеченный ID: $id ---");
+          final id = _extractId(tag);
+          debugPrint("--- [NFC] Извлеченный ID: $id ---");
 
-        if (id == null) {
-          debugPrint("--- [NFC] Не удалось получить ID из этой карты ---");
-          return;
-        }
+          if (id == null) {
+            debugPrint("--- [NFC] Не удалось получить ID из этой карты ---");
+            return;
+          }
 
-        // Вибрируем, чтобы пользователь понял, что считалось
-        HapticFeedback.heavyImpact();
+          HapticFeedback.heavyImpact();
 
-        setState(() {
-          _scannedCardId = id;
-        });
+          setState(() {
+            _scannedCardId = id;
+          });
 
-        await NfcManager.instance.stopSession();
-        debugPrint("--- [NFC] Сессия успешно завершена ---");
-      },
-      onError: (e) async {
-        debugPrint("--- [NFC] Ошибка сессии: $e ---");
-      },
-    );
+          await stopNfcQuietly();
+          debugPrint("--- [NFC] Сессия успешно завершена ---");
+        },
+        onError: (e) async {
+          debugPrint("--- [NFC] Ошибка сессии: $e ---");
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(content: Text(userFacingNfcError(e))),
+            );
+          }
+        },
+      );
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(userFacingNfcError(e))),
+        );
+      }
+    }
   }
 
   Future<void> _register() async {
+    if (_isRegistering) return;
+
     if (!_isAgreed) {
       ScaffoldMessenger.of(context)
           .showSnackBar(const SnackBar(content: Text('Нужно согласие на ОПД')));
       return;
     }
 
-    if (_selectedRole == 'Студент' && _scannedCardId == null) {
+    if (_scannedCardId == null) {
       ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('Сначала приложите карту')));
       return;
     }
 
-    if (_selectedRole == 'Проверяющий' &&
-        _secretController.text.trim() != inspectorSecret) {
-      ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Неверный код проверяющего')));
-      return;
-    }
-
-    if (_selectedRole == 'Преподаватель' &&
-        _secretController.text.trim() != teacherSecret) {
-      ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Неверный код преподавателя')));
-      return;
-    }
-
-    if (_selectedRole == 'Преподаватель' &&
-        _subjectController.text.trim().isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Введите предмет преподавателя')));
-      return;
-    }
-
-    if (_selectedRole == 'Преподаватель' && _selectedTeacherCourses.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Выберите хотя бы один курс')));
+    if (!_groupsLoaded || _selectedGroup == null) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('Выберите группу из загруженного списка')));
       return;
     }
 
     try {
-      final res = await FirebaseAuth.instance.createUserWithEmailAndPassword(
-        email: _emailController.text.trim(),
-        password: _passwordController.text.trim(),
+      setState(() => _isRegistering = true);
+      final response = await authService.registerStudent(
+        RegisterStudentRequest(
+          fullname: _fioController.text.trim(),
+          email: _emailController.text.trim(),
+          password: _passwordController.text.trim(),
+          course: int.parse(_selectedCourse),
+          group: _selectedGroup!,
+          uid: _scannedCardId!,
+        ),
+      );
+      await TokenStore.save(response);
+      await LocalCardEmailStore.saveEmailForUid(
+        _scannedCardId!,
+        response.email,
       );
 
-      await FirebaseFirestore.instance
-          .collection('users')
-          .doc(res.user!.uid)
-          .set({
-        'fio': _fioController.text.trim(),
-        'role': _selectedRole,
-        'cardId': _scannedCardId,
-        'email': _emailController.text.trim(),
-        'course': _selectedRole == 'Студент' ? _selectedCourse : null,
-        'group': _selectedRole == 'Студент' ? _selectedGroup : null,
-        'subject': _selectedRole == 'Преподаватель'
-            ? _subjectController.text.trim()
-            : null,
-        'courses': _selectedRole == 'Преподаватель'
-            ? (_selectedTeacherCourses.toList()..sort())
-            : null,
-      });
-
-      if (_scannedCardId != null) {
-        await saveCardLogin(_scannedCardId!, res.user!.uid, _selectedRole);
+      if (mounted) {
+        Navigator.pushReplacement(
+          context,
+          MaterialPageRoute(
+            builder: (context) =>
+                StudentDashboard(studentId: response.userId.toString()),
+          ),
+        );
       }
-
-      if (mounted) Navigator.pop(context);
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('Ошибка: $e')));
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Ошибка: ${userFacingError(e)}')),
+        );
       }
+    } finally {
+      if (mounted) setState(() => _isRegistering = false);
     }
   }
 
@@ -345,143 +1333,127 @@ class _RegisterScreenState extends State<RegisterScreen> {
                   ),
                 )),
             const SizedBox(height: 20),
-            DropdownButtonFormField(
-              value: _selectedRole,
-              decoration: const InputDecoration(labelText: 'Ваша роль'),
-              items: _roles
-                  .map((r) => DropdownMenuItem(value: r, child: Text(r)))
-                  .toList(),
-              onChanged: (val) => setState(() {
-                _selectedRole = val.toString();
-                _scannedCardId = null; // Сбрасываем карту при смене роли
-              }),
+            const ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: Icon(Icons.school),
+              title: Text('Регистрация студента'),
+              subtitle: Text(
+                  'Преподавателей создаёт администратор, вход только по email и паролю.'),
             ),
             const SizedBox(height: 20),
 
-            if (_selectedRole == 'Студент') ...[
-              Row(children: [
-                Expanded(
-                  child: DropdownButtonFormField(
-                    value: _selectedCourse,
-                    decoration: const InputDecoration(labelText: 'Курс'),
-                    items: ['1', '2', '3', '4']
-                        .map((c) => DropdownMenuItem(value: c, child: Text(c)))
-                        .toList(),
-                    onChanged: (v) => setState(() {
-                      _selectedCourse = v!;
-                      _selectedGroup = groupsForCourse(_selectedCourse).first;
-                    }),
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: DropdownButtonFormField(
-                    value: _selectedGroup,
-                    decoration: const InputDecoration(labelText: 'Группа'),
-                    items: groupsForCourse(_selectedCourse)
-                        .map((g) => DropdownMenuItem(value: g, child: Text(g)))
-                        .toList(),
-                    onChanged: (v) => setState(() => _selectedGroup = v!),
-                  ),
-                ),
-              ]),
-              const SizedBox(height: 20),
-            ],
-
-            if (_selectedRole == 'Преподаватель') ...[
-              TextField(
-                controller: _subjectController,
-                decoration: const InputDecoration(labelText: 'Предмет'),
+            DropdownButtonFormField(
+              value: _selectedCourse,
+              decoration: const InputDecoration(labelText: 'Курс'),
+              items: ['1', '2', '3', '4']
+                  .map((c) => DropdownMenuItem(value: c, child: Text(c)))
+                  .toList(),
+              onChanged: (v) => setState(() {
+                _selectedCourse = v!;
+                _selectedGroup = null;
+                _loadedGroups = [];
+                _groupsLoaded = false;
+                _groupsError = null;
+              }),
+            ),
+            const SizedBox(height: 12),
+            OutlinedButton.icon(
+              onPressed: _isLoadingGroups ? null : _loadGroups,
+              icon: _isLoadingGroups
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.download),
+              label:
+                  Text(_isLoadingGroups ? 'Загрузка...' : 'Загрузить группы'),
+            ),
+            const SizedBox(height: 12),
+            DropdownButtonFormField<String>(
+              value: _selectedGroup,
+              decoration: const InputDecoration(labelText: 'Группа'),
+              items: _loadedGroups
+                  .map((group) =>
+                      DropdownMenuItem(value: group, child: Text(group)))
+                  .toList(),
+              onChanged:
+                  !_groupsLoaded || _isLoadingGroups || _loadedGroups.isEmpty
+                      ? null
+                      : (value) => setState(() => _selectedGroup = value),
+            ),
+            if (_isLoadingGroups)
+              const Padding(
+                padding: EdgeInsets.only(top: 8),
+                child: LinearProgressIndicator(),
               ),
-              const SizedBox(height: 12),
-              Align(
-                alignment: Alignment.centerLeft,
-                child: Text(
-                  'Курсы, у которых ведет',
-                  style: Theme.of(context).textTheme.titleMedium,
+            if (_groupsLoaded && _loadedGroups.isEmpty)
+              const Padding(
+                padding: EdgeInsets.only(top: 8),
+                child: Text('Для выбранного курса группы не найдены'),
+              ),
+            if (_groupsError != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Ошибка загрузки групп: $_groupsError',
+                      style:
+                          TextStyle(color: Theme.of(context).colorScheme.error),
+                    ),
+                    TextButton.icon(
+                      onPressed: _isLoadingGroups ? null : _loadGroups,
+                      icon: const Icon(Icons.refresh),
+                      label: const Text('Повторить загрузку'),
+                    ),
+                  ],
                 ),
               ),
-              const SizedBox(height: 8),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: ['1', '2', '3', '4'].map((course) {
-                  final selected = _selectedTeacherCourses.contains(course);
-                  return FilterChip(
-                    label: Text('$course курс'),
-                    selected: selected,
-                    onSelected: (value) => setState(() {
-                      if (value) {
-                        _selectedTeacherCourses.add(course);
-                      } else {
-                        _selectedTeacherCourses.remove(course);
-                      }
-                    }),
-                  );
-                }).toList(),
-              ),
-              const SizedBox(height: 20),
-            ],
+            const SizedBox(height: 20),
 
             // Кнопка сканирования
-            if (_selectedRole == 'Студент' ||
-                _selectedRole == 'Проверяющий' ||
-                _selectedRole == 'Преподаватель') ...[
-              ElevatedButton.icon(
-                style: ElevatedButton.styleFrom(
-                  minimumSize: const Size(double.infinity, 50),
-                  backgroundColor:
-                      _scannedCardId == null ? Colors.indigo : Colors.green,
-                ),
-                onPressed: _scanCard,
-                icon: Icon(_scannedCardId == null ? Icons.nfc : Icons.check,
-                    color: Colors.white),
-                label: Text(
-                  _scannedCardId == null
-                      ? (_selectedRole == 'Студент'
-                          ? 'ПРИВЯЗАТЬ КАРТУ БГУ'
-                          : 'ПРИВЯЗАТЬ КАРТУ (НЕОБЯЗАТЕЛЬНО)')
-                      : 'КАРТА ПРИВЯЗАНА ($_scannedCardId)',
-                  style: const TextStyle(color: Colors.white),
-                ),
+            ElevatedButton.icon(
+              style: ElevatedButton.styleFrom(
+                minimumSize: const Size(double.infinity, 50),
+                backgroundColor:
+                    _scannedCardId == null ? Colors.indigo : Colors.green,
               ),
-              Text(
-                _selectedRole == 'Студент'
-                    ? 'Используйте вашу карту Белкарт (пропуск БГУ)'
-                    : 'Можно входить без карты, но карту можно привязать',
-                style: const TextStyle(fontSize: 12, color: Colors.grey),
+              onPressed: _scanCard,
+              icon: Icon(_scannedCardId == null ? Icons.nfc : Icons.check,
+                  color: Colors.white),
+              label: Text(
+                _scannedCardId == null
+                    ? 'ПРИВЯЗАТЬ КАРТУ БГУ'
+                    : 'КАРТА ПРИВЯЗАНА ($_scannedCardId)',
+                style: const TextStyle(color: Colors.white),
               ),
-            ],
-
-            if (_selectedRole != 'Студент')
-              TextField(
-                  controller: _secretController,
-                  obscureText: !_isSecretVisible,
-                  decoration: InputDecoration(
-                    labelText: 'Секретный код',
-                    suffixIcon: IconButton(
-                      tooltip: _isSecretVisible
-                          ? 'Скрыть секретный код'
-                          : 'Показать секретный код',
-                      onPressed: () =>
-                          setState(() => _isSecretVisible = !_isSecretVisible),
-                      icon: Icon(_isSecretVisible
-                          ? Icons.visibility_off
-                          : Icons.visibility),
-                    ),
-                  )),
+            ),
+            const Text(
+              'Используйте вашу карту Белкарт (пропуск БГУ)',
+              style: TextStyle(fontSize: 12, color: Colors.grey),
+            ),
 
             const SizedBox(height: 20),
             CheckboxListTile(
                 value: _isAgreed,
-                onChanged: (v) => setState(() => _isAgreed = v!),
+                onChanged: _isRegistering
+                    ? null
+                    : (v) => setState(() => _isAgreed = v!),
                 title: const Text('Согласен на обработку персональных данных')),
             const SizedBox(height: 20),
             ElevatedButton(
                 style: ElevatedButton.styleFrom(
                     minimumSize: const Size(double.infinity, 50)),
-                onPressed: _register,
-                child: const Text('СОЗДАТЬ АККАУНТ')),
+                onPressed: _isRegistering ? null : _register,
+                child: _isRegistering
+                    ? const SizedBox(
+                        width: 22,
+                        height: 22,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Text('СОЗДАТЬ АККАУНТ')),
           ],
         ),
       ),
@@ -499,10 +1471,9 @@ class LoginScreen extends StatefulWidget {
 class _LoginScreenState extends State<LoginScreen> {
   final _emailController = TextEditingController();
   final _passwordController = TextEditingController();
-  final _inspectorSecretController = TextEditingController();
   bool _isCardLoginScanning = false;
+  bool _isLoggingIn = false;
   bool _isPasswordVisible = false;
-  bool _isInspectorSecretVisible = false;
 
   void _showMessage(String message, {Color? backgroundColor}) {
     if (!mounted) return;
@@ -511,55 +1482,167 @@ class _LoginScreenState extends State<LoginScreen> {
     );
   }
 
-  Widget _dashboardForUser(DocumentSnapshot<Map<String, dynamic>> doc) {
-    final data = doc.data();
-    final role = data?['role'] as String?;
-
-    if (role == null) {
-      throw Exception('Роль не указана');
-    }
-
-    if (role == 'Студент') {
-      return StudentDashboard(studentId: doc.id);
-    } else if (role == 'Преподаватель') {
-      return const TeacherDashboard();
-    }
-
-    return const InspectorDashboard();
-  }
-
   Future<void> _login() async {
+    if (_isLoggingIn) return;
+
     try {
-      final res = await FirebaseAuth.instance.signInWithEmailAndPassword(
-        email: _emailController.text.trim(),
-        password: _passwordController.text.trim(),
+      setState(() => _isLoggingIn = true);
+      final response = await authService.loginStudent(
+        LoginRequest(
+          email: _emailController.text.trim(),
+          password: _passwordController.text.trim(),
+        ),
       );
+      await TokenStore.save(response);
 
-      final doc = await FirebaseFirestore.instance
-          .collection('users')
-          .doc(res.user!.uid)
-          .get();
-
-      if (!doc.exists) {
-        throw Exception('Профиль пользователя не найден');
+      if (response.role == 'student') {
+        await _offerCardBinding(response);
+        if (mounted) {
+          Navigator.pushReplacement(
+            context,
+            MaterialPageRoute(
+              builder: (context) =>
+                  StudentDashboard(studentId: response.userId.toString()),
+            ),
+          );
+        }
+        return;
       }
 
-      final role = doc.data()?['role'] as String?;
-      if (role == 'Проверяющий' &&
-          _inspectorSecretController.text.trim() != inspectorSecret) {
-        await FirebaseAuth.instance.signOut();
-        throw Exception('Неверный код проверяющего');
+      if (response.role == 'teacher') {
+        if (mounted) {
+          Navigator.pushReplacement(
+            context,
+            MaterialPageRoute(builder: (context) => const TeacherDashboard()),
+          );
+        }
+        return;
       }
 
-      if (mounted) {
-        Navigator.pushReplacement(
-          context,
-          MaterialPageRoute(builder: (context) => _dashboardForUser(doc)),
-        );
+      if (response.role == 'admin') {
+        if (mounted) {
+          Navigator.pushReplacement(
+            context,
+            MaterialPageRoute(builder: (context) => const AdminDashboard()),
+          );
+        }
+        return;
       }
     } catch (e) {
-      _showMessage('Ошибка: $e');
+      _showMessage('Ошибка: ${userFacingError(e)}');
+    } finally {
+      if (mounted) setState(() => _isLoggingIn = false);
     }
+  }
+
+  Future<void> _offerCardBinding(AuthTokenResponse response) async {
+    final shouldBind = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Привязать карту'),
+        content:
+            const Text('Приложите карту, чтобы в следующий раз войти по NFC.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Позже'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Привязать'),
+          ),
+        ],
+      ),
+    );
+
+    if (shouldBind != true) return;
+
+    final isAvailable = await NfcManager.instance.isAvailable();
+    if (!mounted) return;
+
+    if (!isAvailable) {
+      _showMessage('Включите NFC в настройках телефона!');
+      return;
+    }
+
+    _showMessage('Поднесите карту студента...');
+    final completer = Completer<void>();
+
+    await stopNfcQuietly();
+    try {
+      await NfcManager.instance.startSession(
+        pollingOptions: {
+          NfcPollingOption.iso14443,
+          NfcPollingOption.iso15693,
+        },
+        onDiscovered: (tag) async {
+          final uid = extractNfcId(tag);
+          await stopNfcQuietly();
+
+          if (uid == null) {
+            if (!completer.isCompleted) completer.complete();
+            _showMessage('Не удалось прочитать ID карты');
+            return;
+          }
+
+          await LocalCardEmailStore.saveEmailForUid(uid, response.email);
+
+          HapticFeedback.heavyImpact();
+          _showMessage('Карта привязана', backgroundColor: Colors.green);
+          if (!completer.isCompleted) completer.complete();
+        },
+        onError: (e) async {
+          _showMessage(userFacingNfcError(e));
+          if (!completer.isCompleted) completer.complete();
+        },
+      );
+    } catch (e) {
+      _showMessage(userFacingNfcError(e));
+      if (!completer.isCompleted) completer.complete();
+    }
+
+    await completer.future.timeout(
+      const Duration(seconds: 30),
+      onTimeout: () async {
+        await stopNfcQuietly();
+      },
+    );
+  }
+
+  Future<String?> _askPasswordForEmail(String email) {
+    final controller = TextEditingController();
+    bool visible = false;
+
+    return showDialog<String>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: const Text('Введите пароль'),
+          content: TextField(
+            controller: controller,
+            obscureText: !visible,
+            decoration: InputDecoration(
+              labelText: email,
+              suffixIcon: IconButton(
+                tooltip: visible ? 'Скрыть пароль' : 'Показать пароль',
+                onPressed: () => setDialogState(() => visible = !visible),
+                icon: Icon(visible ? Icons.visibility_off : Icons.visibility),
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Отмена'),
+            ),
+            ElevatedButton(
+              onPressed: () => Navigator.pop(context, controller.text),
+              child: const Text('Войти'),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   Future<void> _loginWithCard() async {
@@ -574,98 +1657,113 @@ class _LoginScreenState extends State<LoginScreen> {
     setState(() => _isCardLoginScanning = true);
     _showMessage('Поднесите карту студента к телефону...');
 
-    NfcManager.instance.startSession(
-      pollingOptions: {
-        NfcPollingOption.iso14443,
-        NfcPollingOption.iso15693,
-      },
-      onDiscovered: (tag) async {
-        final cardId = extractNfcId(tag);
-        await NfcManager.instance.stopSession();
+    await stopNfcQuietly();
+    try {
+      await NfcManager.instance.startSession(
+        pollingOptions: {
+          NfcPollingOption.iso14443,
+          NfcPollingOption.iso15693,
+        },
+        onDiscovered: (tag) async {
+          final cardId = extractNfcId(tag);
+          await stopNfcQuietly();
 
-        if (cardId == null) {
-          if (mounted) {
-            setState(() => _isCardLoginScanning = false);
-            _showMessage('Не удалось прочитать ID карты');
+          if (cardId == null) {
+            if (mounted) {
+              setState(() => _isCardLoginScanning = false);
+              _showMessage('Не удалось прочитать ID карты');
+            }
+            return;
           }
-          return;
-        }
 
-        try {
-          final cardLogin = await FirebaseFirestore.instance
-              .collection('card_logins')
-              .doc(cardId)
-              .get();
-
-          DocumentSnapshot<Map<String, dynamic>>? userDoc;
-          String? role;
-
-          if (cardLogin.exists) {
-            final cardData = cardLogin.data();
-            final userId = cardData?['userId'] as String?;
-            role = cardData?['role'] as String?;
-
-            if (userId == null) {
-              throw Exception('У карты не указан пользователь');
+          try {
+            final email = await LocalCardEmailStore.emailForUid(cardId);
+            if (email == null) {
+              throw Exception(
+                  'Карта неизвестна. Войдите по email и привяжите ее.');
             }
 
-            userDoc = await FirebaseFirestore.instance
-                .collection('users')
-                .doc(userId)
-                .get();
-          } else {
-            if (FirebaseAuth.instance.currentUser == null) {
-              await FirebaseAuth.instance.signInAnonymously();
+            if (TokenStore.isTokenAlive() &&
+                TokenStore.email == email &&
+                TokenStore.role == 'student' &&
+                TokenStore.userId != null) {
+              if (mounted) {
+                setState(() => _isCardLoginScanning = false);
+                Navigator.pushReplacement(
+                  context,
+                  MaterialPageRoute(
+                    builder: (context) => StudentDashboard(
+                        studentId: TokenStore.userId.toString()),
+                  ),
+                );
+              }
+              return;
             }
 
-            final users = await FirebaseFirestore.instance
-                .collection('users')
-                .where('cardId', isEqualTo: cardId)
-                .limit(1)
-                .get();
-
-            if (users.docs.isEmpty) {
-              throw Exception('Карта не найдена в базе');
+            if (TokenStore.isRefreshTokenAlive()) {
+              final refreshed = await authService.refreshTokens();
+              if (refreshed &&
+                  TokenStore.email == email &&
+                  TokenStore.role == 'student' &&
+                  TokenStore.userId != null) {
+                if (mounted) {
+                  setState(() => _isCardLoginScanning = false);
+                  Navigator.pushReplacement(
+                    context,
+                    MaterialPageRoute(
+                      builder: (context) => StudentDashboard(
+                          studentId: TokenStore.userId.toString()),
+                    ),
+                  );
+                }
+                return;
+              }
             }
 
-            userDoc = users.docs.first;
-            role = userDoc.data()?['role'] as String?;
-            await saveCardLogin(cardId, userDoc.id, role ?? 'Студент');
-          }
+            final password = await _askPasswordForEmail(email);
+            if (password == null || password.isEmpty) {
+              if (mounted) setState(() => _isCardLoginScanning = false);
+              return;
+            }
 
-          if (role != 'Студент') {
-            throw Exception('Вход по карте доступен только студентам');
-          }
-
-          if (!userDoc.exists) {
-            throw Exception('Пользователь карты не найден');
-          }
-
-          HapticFeedback.heavyImpact();
-
-          if (mounted) {
-            setState(() => _isCardLoginScanning = false);
-            Navigator.pushReplacement(
-              context,
-              MaterialPageRoute(
-                builder: (context) => StudentDashboard(studentId: userDoc!.id),
-              ),
+            final response = await authService.loginStudent(
+              LoginRequest(email: email, password: password),
             );
+            await TokenStore.save(response);
+            await LocalCardEmailStore.saveEmailForUid(cardId, response.email);
+
+            HapticFeedback.heavyImpact();
+
+            if (mounted) {
+              setState(() => _isCardLoginScanning = false);
+              Navigator.pushReplacement(
+                context,
+                MaterialPageRoute(
+                  builder: (context) =>
+                      StudentDashboard(studentId: response.userId.toString()),
+                ),
+              );
+            }
+          } catch (e) {
+            if (mounted) {
+              setState(() => _isCardLoginScanning = false);
+              _showMessage('Ошибка входа по карте: ${userFacingError(e)}');
+            }
           }
-        } catch (e) {
+        },
+        onError: (e) async {
           if (mounted) {
             setState(() => _isCardLoginScanning = false);
-            _showMessage('Ошибка входа по карте: $e');
+            _showMessage(userFacingNfcError(e));
           }
-        }
-      },
-      onError: (e) async {
-        if (mounted) {
-          setState(() => _isCardLoginScanning = false);
-          _showMessage('Ошибка NFC: $e');
-        }
-      },
-    );
+        },
+      );
+    } catch (e) {
+      if (mounted) {
+        setState(() => _isCardLoginScanning = false);
+        _showMessage(userFacingNfcError(e));
+      }
+    }
   }
 
   @override
@@ -695,27 +1793,20 @@ class _LoginScreenState extends State<LoginScreen> {
                         : Icons.visibility),
                   ),
                 )),
-            TextField(
-                controller: _inspectorSecretController,
-                obscureText: !_isInspectorSecretVisible,
-                decoration: InputDecoration(
-                  labelText: 'Код проверяющего (если нужен)',
-                  suffixIcon: IconButton(
-                    tooltip: _isInspectorSecretVisible
-                        ? 'Скрыть код проверяющего'
-                        : 'Показать код проверяющего',
-                    onPressed: () => setState(() =>
-                        _isInspectorSecretVisible = !_isInspectorSecretVisible),
-                    icon: Icon(_isInspectorSecretVisible
-                        ? Icons.visibility_off
-                        : Icons.visibility),
-                  ),
-                )),
-            const SizedBox(height: 16),
-            ElevatedButton(onPressed: _login, child: const Text('ВОЙТИ')),
+            ElevatedButton(
+              onPressed: _isLoggingIn ? null : _login,
+              child: _isLoggingIn
+                  ? const SizedBox(
+                      width: 22,
+                      height: 22,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Text('ВОЙТИ'),
+            ),
             const SizedBox(height: 12),
             OutlinedButton.icon(
-              onPressed: _isCardLoginScanning ? null : _loginWithCard,
+              onPressed:
+                  _isCardLoginScanning || _isLoggingIn ? null : _loginWithCard,
               icon:
                   Icon(_isCardLoginScanning ? Icons.hourglass_top : Icons.nfc),
               label: Text(_isCardLoginScanning
@@ -740,13 +1831,279 @@ class StudentDashboard extends StatefulWidget {
 }
 
 class _StudentDashboardState extends State<StudentDashboard> {
-  String? get _studentId =>
-      widget.studentId ?? FirebaseAuth.instance.currentUser?.uid;
+  String? get _studentId => widget.studentId ?? TokenStore.userId?.toString();
+  late Future<List<StudentAttendanceRecord>> _attendanceFuture;
+  bool _weekMode = true;
+  DateTime _selectedDate = DateTime.now();
+  String _attendanceStatusFilter = 'all';
+
+  String get _attendanceLoadFrom {
+    return dateKey(DateTime.now().subtract(const Duration(days: 60)));
+  }
+
+  String get _attendanceLoadTo {
+    return dateKey(DateTime.now());
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _attendanceFuture = _loadAttendance();
+  }
 
   void _showMessage(String message, {Color? backgroundColor}) {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(content: Text(message), backgroundColor: backgroundColor),
+    );
+  }
+
+  Future<void> _reloadAttendance() async {
+    setState(() {
+      _attendanceFuture = _loadAttendance();
+    });
+    await _attendanceFuture;
+  }
+
+  Future<List<StudentAttendanceRecord>> _loadAttendance() {
+    return authService.fetchStudentAttendance(
+      from: _attendanceLoadFrom,
+      to: _attendanceLoadTo,
+    );
+  }
+
+  List<StudentAttendanceRecord> _filterAttendanceRecords(
+    List<StudentAttendanceRecord> records,
+  ) {
+    final from = _weekMode ? startOfWeek(_selectedDate) : _selectedDate;
+    final to = _weekMode ? endOfWeek(_selectedDate) : _selectedDate;
+    final normalizedFrom = DateTime(from.year, from.month, from.day);
+    final normalizedTo = DateTime(to.year, to.month, to.day);
+
+    return records.where((record) {
+      final recordDate = attendanceRecordDate(record.date);
+      if (recordDate == null) return false;
+      final inDateRange = !recordDate.isBefore(normalizedFrom) &&
+          !recordDate.isAfter(normalizedTo);
+      if (!inDateRange) return false;
+      if (_attendanceStatusFilter == 'present') return record.present;
+      if (_attendanceStatusFilter == 'absent') return !record.present;
+      return true;
+    }).toList();
+  }
+
+  Future<void> _pickAttendanceDate() async {
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: _selectedDate,
+      firstDate: DateTime(2020),
+      lastDate: DateTime.now().add(const Duration(days: 365)),
+    );
+
+    if (picked != null && mounted) {
+      setState(() {
+        _selectedDate = picked;
+      });
+    }
+  }
+
+  Widget _buildAttendanceSummary(List<StudentAttendanceRecord> records) {
+    final total = records.length;
+    final present = records.where((record) => record.present).length;
+    final absent = total - present;
+    final percent = total == 0 ? 0 : (present * 100 / total).round();
+
+    Widget item(String label, String value) {
+      return Expanded(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(label, style: Theme.of(context).textTheme.labelMedium),
+            const SizedBox(height: 2),
+            Text(value, style: Theme.of(context).textTheme.titleMedium),
+          ],
+        ),
+      );
+    }
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: Theme.of(context).colorScheme.surfaceContainerHighest,
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.all(12),
+          child: Row(
+            children: [
+              item('Всего', '$total'),
+              item('Присутствовал', '$present'),
+              item('Отсутствовал', '$absent'),
+              item('%', '$percent%'),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildAttendanceToolbar() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: Row(
+          children: [
+            SegmentedButton<bool>(
+              segments: const [
+                ButtonSegment(
+                  value: true,
+                  label: Text('Неделя'),
+                  icon: Icon(Icons.view_week),
+                ),
+                ButtonSegment(
+                  value: false,
+                  label: Text('День'),
+                  icon: Icon(Icons.today),
+                ),
+              ],
+              selected: {_weekMode},
+              onSelectionChanged: (value) => setState(() {
+                _weekMode = value.first;
+              }),
+            ),
+            const SizedBox(width: 8),
+            OutlinedButton.icon(
+              onPressed: _pickAttendanceDate,
+              icon: const Icon(Icons.calendar_today),
+              label: Text(
+                _weekMode
+                    ? '${readableDate(startOfWeek(_selectedDate))} - ${readableDate(endOfWeek(_selectedDate))}'
+                    : readableDate(_selectedDate),
+              ),
+            ),
+            const SizedBox(width: 8),
+            SegmentedButton<String>(
+              segments: const [
+                ButtonSegment(
+                  value: 'all',
+                  label: Text('Все'),
+                  icon: Icon(Icons.list),
+                ),
+                ButtonSegment(
+                  value: 'present',
+                  label: Text('Присутствовал'),
+                  icon: Icon(Icons.check_circle),
+                ),
+                ButtonSegment(
+                  value: 'absent',
+                  label: Text('Отсутствовал'),
+                  icon: Icon(Icons.cancel),
+                ),
+              ],
+              selected: {_attendanceStatusFilter},
+              onSelectionChanged: (value) => setState(() {
+                _attendanceStatusFilter = value.first;
+              }),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildAttendanceCard(StudentAttendanceRecord record) {
+    final statusText = record.present ? 'Присутствовал' : 'Отсутствовал';
+    final statusColor = record.present ? Colors.green : Colors.red;
+    final pairTime =
+        '${readableTime(record.startedAt)} - ${readableTime(record.finishedAt)}';
+
+    Widget infoRow(IconData icon, String label, String value) {
+      return Padding(
+        padding: const EdgeInsets.only(top: 8),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Icon(icon, size: 18, color: Theme.of(context).colorScheme.primary),
+            const SizedBox(width: 8),
+            SizedBox(
+              width: 108,
+              child: Text(
+                label,
+                style: Theme.of(context).textTheme.labelMedium,
+              ),
+            ),
+            Expanded(
+              child: Text(
+                value.isEmpty ? '-' : value,
+                softWrap: true,
+                overflow: TextOverflow.visible,
+                style: Theme.of(context).textTheme.bodyMedium,
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return Card(
+      margin: const EdgeInsets.fromLTRB(16, 6, 16, 6),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Chip(
+                  label: Text(
+                    statusText,
+                    style: TextStyle(
+                      color: statusColor,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  avatar: Icon(
+                    record.present ? Icons.check_circle : Icons.cancel,
+                    size: 18,
+                    color: statusColor,
+                  ),
+                  side: BorderSide(color: statusColor),
+                  backgroundColor: statusColor.withValues(alpha: 0.08),
+                ),
+                Chip(
+                  label: Text(record.date),
+                  avatar: const Icon(Icons.calendar_today, size: 18),
+                ),
+                Chip(
+                  label: Text(pairTime),
+                  avatar: const Icon(Icons.schedule, size: 18),
+                ),
+              ],
+            ),
+            infoRow(Icons.menu_book, 'Предмет', record.subject),
+            infoRow(Icons.groups, 'Группа', record.group),
+            infoRow(Icons.person, 'Преподаватель', record.teacher),
+            infoRow(Icons.meeting_room, 'Аудитория', record.room),
+            infoRow(Icons.class_, 'Пара', record.pair),
+            infoRow(Icons.category, 'Тип', record.lessonType),
+            infoRow(Icons.input, 'Источник', record.source),
+            infoRow(
+              Icons.nfc,
+              'Сканирование',
+              record.scannedAt == null
+                  ? 'не сканировался'
+                  : readableTime(record.scannedAt),
+            ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -767,64 +2124,72 @@ class _StudentDashboardState extends State<StudentDashboard> {
 
     _showMessage('Поднесите карту, которую нужно привязать...');
 
-    NfcManager.instance.startSession(
-      pollingOptions: {
-        NfcPollingOption.iso14443,
-        NfcPollingOption.iso15693,
-      },
-      onDiscovered: (tag) async {
-        final cardId = extractNfcId(tag);
-        await NfcManager.instance.stopSession();
+    await stopNfcQuietly();
+    try {
+      await NfcManager.instance.startSession(
+        pollingOptions: {
+          NfcPollingOption.iso14443,
+          NfcPollingOption.iso15693,
+        },
+        onDiscovered: (tag) async {
+          final cardId = extractNfcId(tag);
+          await stopNfcQuietly();
 
-        if (cardId == null) {
-          _showMessage('Не удалось прочитать ID карты');
-          return;
-        }
-
-        try {
-          final userRef =
-              FirebaseFirestore.instance.collection('users').doc(studentId);
-          final userSnapshot = await userRef.get();
-          final oldCardId = userSnapshot.data()?['cardId'] as String?;
-
-          final existingCard = await FirebaseFirestore.instance
-              .collection('users')
-              .where('cardId', isEqualTo: cardId)
-              .limit(1)
-              .get();
-
-          if (existingCard.docs.isNotEmpty &&
-              existingCard.docs.first.id != studentId) {
-            throw Exception('Эта карта уже привязана к другому пользователю');
+          if (cardId == null) {
+            _showMessage('Не удалось прочитать ID карты');
+            return;
           }
 
-          await userRef.update({'cardId': cardId});
-          await saveCardLogin(cardId, studentId, 'Студент');
+          try {
+            final userRef =
+                FirebaseFirestore.instance.collection('users').doc(studentId);
+            final userSnapshot = await userRef.get();
+            final oldCardId = userSnapshot.data()?['cardId'] as String?;
+            final email =
+                userSnapshot.data()?['email'] as String? ?? TokenStore.email;
 
-          if (oldCardId != null &&
-              oldCardId.isNotEmpty &&
-              oldCardId != cardId) {
-            await FirebaseFirestore.instance
-                .collection('card_logins')
-                .doc(oldCardId)
-                .delete();
+            final existingCard = await FirebaseFirestore.instance
+                .collection('users')
+                .where('cardId', isEqualTo: cardId)
+                .limit(1)
+                .get();
+
+            if (existingCard.docs.isNotEmpty &&
+                existingCard.docs.first.id != studentId) {
+              throw Exception('Эта карта уже привязана к другому пользователю');
+            }
+
+            await userRef.update({'cardId': cardId});
+            await saveCardLogin(cardId, studentId, 'Студент');
+            if (email != null) {
+              await LocalCardEmailStore.saveEmailForUid(cardId, email);
+            }
+
+            if (oldCardId != null &&
+                oldCardId.isNotEmpty &&
+                oldCardId != cardId) {
+              await FirebaseFirestore.instance
+                  .collection('card_logins')
+                  .doc(oldCardId)
+                  .delete();
+            }
+
+            HapticFeedback.heavyImpact();
+            _showMessage('Карта привязана: $cardId',
+                backgroundColor: Colors.green);
+          } catch (e) {
+            _showMessage('Ошибка привязки карты: ${userFacingError(e)}');
           }
-
-          HapticFeedback.heavyImpact();
-          _showMessage('Карта привязана: $cardId',
-              backgroundColor: Colors.green);
-        } catch (e) {
-          _showMessage('Ошибка привязки карты: $e');
-        }
-      },
-      onError: (e) async => _showMessage('Ошибка NFC: $e'),
-    );
+        },
+        onError: (e) async => _showMessage(userFacingNfcError(e)),
+      );
+    } catch (e) {
+      _showMessage(userFacingNfcError(e));
+    }
   }
 
   Future<void> _logout(BuildContext context) async {
-    if (FirebaseAuth.instance.currentUser != null) {
-      await FirebaseAuth.instance.signOut();
-    }
+    await authService.revoke();
     if (context.mounted) {
       Navigator.pushAndRemoveUntil(
         context,
@@ -888,50 +2253,37 @@ class _StudentDashboardState extends State<StudentDashboard> {
           ),
           const Divider(height: 1),
           Expanded(
-            child: StreamBuilder<QuerySnapshot>(
-              stream: FirebaseFirestore.instance
-                  .collection('attendance')
-                  .where('studentId', isEqualTo: uid)
-                  .snapshots(),
+            child: FutureBuilder<List<StudentAttendanceRecord>>(
+              future: _attendanceFuture,
               builder: (context, snapshot) {
-                if (snapshot.hasError) {
-                  return Center(child: Text('Ошибка: ${snapshot.error}'));
-                }
-
-                if (!snapshot.hasData) {
+                if (snapshot.connectionState != ConnectionState.done) {
                   return const Center(child: CircularProgressIndicator());
                 }
 
-                final docs = snapshot.data!.docs.toList()
-                  ..sort(compareAttendanceByTimestampDesc);
-
-                if (docs.isEmpty) {
-                  return const Center(
-                    child: Text('Пока нет отметок посещаемости'),
-                  );
+                if (snapshot.hasError) {
+                  return Center(
+                      child:
+                          Text('Ошибка: ${userFacingError(snapshot.error!)}'));
                 }
 
-                return ListView.builder(
-                  itemCount: docs.length,
-                  itemBuilder: (context, i) {
-                    final d = docs[i];
-                    final timestamp = d['timestamp'];
+                final allRecords = snapshot.data ?? const [];
+                final records =
+                    _filterAttendanceRecords(snapshot.data ?? const []);
 
-                    DateTime? dateTime;
-                    if (timestamp != null) {
-                      dateTime = (timestamp as Timestamp).toDate();
-                    }
-
-                    return ListTile(
-                      leading:
-                          const Icon(Icons.check_circle, color: Colors.green),
-                      title: Text('Аудитория: ${d['room']}'),
-                      subtitle: Text(
-                        'Курс: ${d['course']} | Группа: ${d['group']}\n'
-                        '${dateTime != null ? dateTime.toString() : ''}',
-                      ),
-                    );
-                  },
+                return RefreshIndicator(
+                  onRefresh: _reloadAttendance,
+                  child: ListView(
+                    children: [
+                      _buildAttendanceSummary(allRecords),
+                      _buildAttendanceToolbar(),
+                      if (records.isEmpty) ...[
+                        const SizedBox(height: 120),
+                        const Center(child: Text('Нет данных')),
+                      ] else
+                        ...records.map(_buildAttendanceCard),
+                      const SizedBox(height: 12),
+                    ],
+                  ),
                 );
               },
             ),
@@ -943,11 +2295,52 @@ class _StudentDashboardState extends State<StudentDashboard> {
 }
 
 // --- 5. ЭКРАН ПРЕПОДАВАТЕЛЯ ---
-class TeacherDashboard extends StatelessWidget {
+class TeacherDashboard extends StatefulWidget {
   const TeacherDashboard({super.key});
 
+  @override
+  State<TeacherDashboard> createState() => _TeacherDashboardState();
+}
+
+class _TeacherDashboardState extends State<TeacherDashboard> {
+  final _roomController = TextEditingController();
+  final _subjectController = TextEditingController();
+  late Future<List<TeacherSubject>> _subjectsFuture;
+  late Future<List<String>> _roomsFuture;
+  TeacherSubject? _selectedSubject;
+  String? _selectedRoom;
+  int _selectedLesson = 1;
+  bool _isScanning = false;
+  bool _isSubmitting = false;
+  DateTime? _startedAt;
+  final Map<String, DateTime> _scans = {};
+
+  @override
+  void initState() {
+    super.initState();
+    _subjectsFuture = authService.fetchTeacherSubjects();
+    _roomsFuture = authService.fetchRooms();
+  }
+
+  @override
+  void dispose() {
+    _roomController.dispose();
+    _subjectController.dispose();
+    if (_isScanning) {
+      stopNfcQuietly();
+    }
+    super.dispose();
+  }
+
+  void _showMessage(String message, {Color? backgroundColor}) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(message), backgroundColor: backgroundColor),
+    );
+  }
+
   Future<void> _logout(BuildContext context) async {
-    await FirebaseAuth.instance.signOut();
+    await authService.revoke();
     if (context.mounted) {
       Navigator.pushAndRemoveUntil(
         context,
@@ -957,109 +2350,549 @@ class TeacherDashboard extends StatelessWidget {
     }
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final uid = FirebaseAuth.instance.currentUser?.uid;
-
-    if (uid == null) {
-      return Scaffold(
-        appBar: AppBar(title: const Text('Панель преподавателя')),
-        body: const Center(child: Text('Преподаватель не найден')),
-      );
+  Future<void> _startScanning() async {
+    if (_selectedSubject == null) {
+      _showMessage('Выберите предмет');
+      return;
+    }
+    if (_selectedRoom == null) {
+      _showMessage('Укажите аудиторию');
+      return;
     }
 
-    return StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
-      stream:
-          FirebaseFirestore.instance.collection('users').doc(uid).snapshots(),
-      builder: (context, snapshot) {
-        final data = snapshot.data?.data();
-        final fio = data?['fio'] as String? ?? 'Преподаватель';
-        final subject = data?['subject'] as String? ?? 'Предмет не указан';
-        final courses = (data?['courses'] as List?)?.cast<String>() ?? ['1'];
+    final isAvailable = await NfcManager.instance.isAvailable();
+    if (!mounted) return;
+    if (!isAvailable) {
+      _showMessage('Включите NFC в настройках телефона');
+      return;
+    }
 
-        return Scaffold(
-          appBar: AppBar(
-            title: const Text('Панель преподавателя'),
-            actions: [
-              IconButton(
-                onPressed: () => _logout(context),
-                icon: const Icon(Icons.logout),
-              )
+    await stopNfcQuietly();
+    setState(() {
+      _isScanning = true;
+      _startedAt = DateTime.now();
+      _scans.clear();
+    });
+
+    try {
+      await NfcManager.instance.startSession(
+        pollingOptions: {
+          NfcPollingOption.iso14443,
+          NfcPollingOption.iso15693,
+        },
+        onDiscovered: (tag) async {
+          final uid = extractNfcId(tag);
+          if (uid == null) {
+            _showMessage('Не удалось прочитать карту');
+            return;
+          }
+          HapticFeedback.heavyImpact();
+          if (mounted) {
+            setState(() => _scans[uid] = DateTime.now());
+            _showMessage('Карта считана: $uid', backgroundColor: Colors.green);
+          }
+        },
+        onError: (e) async {
+          if (mounted) {
+            setState(() => _isScanning = false);
+            _showMessage(userFacingNfcError(e));
+          }
+        },
+      );
+    } catch (e) {
+      if (mounted) {
+        setState(() => _isScanning = false);
+        _showMessage(userFacingNfcError(e));
+      }
+    }
+  }
+
+  Future<void> _stopAndSubmit() async {
+    final subject = _selectedSubject;
+    final startedAt = _startedAt;
+    if (subject == null || startedAt == null) return;
+
+    setState(() {
+      _isSubmitting = true;
+      _isScanning = false;
+    });
+    await stopNfcQuietly();
+
+    try {
+      await authService.createAttendanceSession(
+        subject: subject,
+        lesson: _selectedLesson,
+        room: _selectedRoom!,
+        scans: Map<String, DateTime>.from(_scans),
+        startedAt: startedAt,
+        finishedAt: DateTime.now(),
+      );
+      if (mounted) {
+        setState(() {
+          _scans.clear();
+          _startedAt = null;
+        });
+        _showMessage('Отметка отправлена', backgroundColor: Colors.green);
+      }
+    } catch (e) {
+      if (mounted) _showMessage('Ошибка отправки: ${userFacingError(e)}');
+    } finally {
+      if (mounted) setState(() => _isSubmitting = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Панель преподавателя'),
+        actions: [
+          IconButton(
+            onPressed: () => _logout(context),
+            icon: const Icon(Icons.logout),
+          ),
+        ],
+      ),
+      body: FutureBuilder<List<TeacherSubject>>(
+        future: _subjectsFuture,
+        builder: (context, snapshot) {
+          if (snapshot.connectionState != ConnectionState.done) {
+            return const Center(child: CircularProgressIndicator());
+          }
+
+          if (snapshot.hasError) {
+            return Center(child: Text('Ошибка справочника: ${snapshot.error}'));
+          }
+
+          final subjects = snapshot.data ?? const [];
+          if (subjects.isEmpty) {
+            return const Center(child: Text('Нет доступных предметов'));
+          }
+
+          return ListView(
+            padding: const EdgeInsets.all(16),
+            children: [
+              Text('Начать отметку',
+                  style: Theme.of(context).textTheme.headlineSmall),
+              const SizedBox(height: 16),
+              Autocomplete<TeacherSubject>(
+                displayStringForOption: (subject) => subject.name,
+                optionsBuilder: (value) {
+                  final query = value.text.trim().toLowerCase();
+                  if (query.isEmpty) return subjects;
+                  return subjects.where(
+                    (subject) => subject.name.toLowerCase().contains(query),
+                  );
+                },
+                onSelected: (subject) => setState(() {
+                  _selectedSubject = subject;
+                  _subjectController.text = subject.name;
+                }),
+                fieldViewBuilder:
+                    (context, controller, focusNode, onFieldSubmitted) {
+                  if (controller.text != _subjectController.text) {
+                    controller.text = _subjectController.text;
+                  }
+                  return TextField(
+                    controller: controller,
+                    focusNode: focusNode,
+                    enabled: !_isScanning,
+                    decoration: const InputDecoration(labelText: 'Предмет'),
+                    onChanged: (value) => setState(() {
+                      _subjectController.text = value;
+                      if (_selectedSubject?.name != value) {
+                        _selectedSubject = null;
+                      }
+                    }),
+                  );
+                },
+              ),
+              if (_subjectController.text.isNotEmpty &&
+                  _selectedSubject == null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 4),
+                  child: Text(
+                    'Вариант не найден, обратитесь к администратору',
+                    style: TextStyle(
+                      color: Theme.of(context).colorScheme.error,
+                      fontSize: 12,
+                    ),
+                  ),
+                ),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  Expanded(
+                    child: DropdownButtonFormField<int>(
+                      value: _selectedLesson,
+                      decoration: const InputDecoration(labelText: 'Пара'),
+                      items: List.generate(10, (i) => i + 1)
+                          .map((lesson) => DropdownMenuItem(
+                                value: lesson,
+                                child: Text('$lesson'),
+                              ))
+                          .toList(),
+                      onChanged: _isScanning
+                          ? null
+                          : (value) =>
+                              setState(() => _selectedLesson = value ?? 1),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: FutureBuilder<List<String>>(
+                      future: _roomsFuture,
+                      builder: (context, roomSnapshot) {
+                        if (roomSnapshot.connectionState !=
+                            ConnectionState.done) {
+                          return const TextField(
+                            enabled: false,
+                            decoration: InputDecoration(labelText: 'Аудитория'),
+                          );
+                        }
+                        final rooms = roomSnapshot.data ?? const [];
+                        if (rooms.isEmpty) {
+                          return const TextField(
+                            enabled: false,
+                            decoration: InputDecoration(
+                              labelText: 'Аудитория',
+                              helperText: 'Нет аудиторий',
+                            ),
+                          );
+                        }
+                        return Autocomplete<String>(
+                          optionsBuilder: (value) {
+                            final query = value.text.trim().toLowerCase();
+                            if (query.isEmpty) return rooms;
+                            return rooms.where(
+                                (room) => room.toLowerCase().contains(query));
+                          },
+                          onSelected: (room) => setState(() {
+                            _selectedRoom = room;
+                            _roomController.text = room;
+                          }),
+                          fieldViewBuilder:
+                              (context, controller, focusNode, onSubmit) {
+                            if (controller.text != _roomController.text) {
+                              controller.text = _roomController.text;
+                            }
+                            return TextField(
+                              controller: controller,
+                              focusNode: focusNode,
+                              enabled: !_isScanning,
+                              decoration:
+                                  const InputDecoration(labelText: 'Аудитория'),
+                              onChanged: (value) => setState(() {
+                                _roomController.text = value;
+                                if (_selectedRoom != value) {
+                                  _selectedRoom = null;
+                                }
+                              }),
+                            );
+                          },
+                        );
+                      },
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 20),
+              FilledButton.icon(
+                onPressed: _isSubmitting
+                    ? null
+                    : _isScanning
+                        ? _stopAndSubmit
+                        : _startScanning,
+                icon: Icon(_isScanning ? Icons.cloud_upload : Icons.nfc),
+                label: Text(
+                    _isScanning ? 'Завершить и отправить' : 'Начать отметку'),
+              ),
+              const SizedBox(height: 16),
+              ListTile(
+                leading: const Icon(Icons.credit_card),
+                title: Text('Считано карт: ${_scans.length}'),
+                subtitle: Text(_isScanning
+                    ? 'Подносите карты студентов'
+                    : 'Выберите пару и начните сканирование'),
+              ),
+              ..._scans.entries.map(
+                (entry) => ListTile(
+                  dense: true,
+                  leading: const Icon(Icons.check_circle, color: Colors.green),
+                  title: Text(entry.key),
+                  subtitle: Text('Сканирование: ${readableTime(entry.value)}'),
+                ),
+              ),
             ],
+          );
+        },
+      ),
+    );
+  }
+}
+
+class AdminDashboard extends StatefulWidget {
+  const AdminDashboard({super.key});
+
+  @override
+  State<AdminDashboard> createState() => _AdminDashboardState();
+}
+
+class _AdminDashboardState extends State<AdminDashboard> {
+  final _emailFilterController = TextEditingController();
+  final _newEmailController = TextEditingController();
+  final _newPasswordController = TextEditingController();
+  String _roleFilter = '';
+  String _newRole = 'teacher';
+  late Future<List<AdminUser>> _usersFuture = _loadUsers();
+
+  @override
+  void dispose() {
+    _emailFilterController.dispose();
+    _newEmailController.dispose();
+    _newPasswordController.dispose();
+    super.dispose();
+  }
+
+  Future<List<AdminUser>> _loadUsers() {
+    return authService.fetchAdminUsers(
+      role: _roleFilter,
+      email: _emailFilterController.text.trim(),
+    );
+  }
+
+  void _reloadUsers() {
+    setState(() => _usersFuture = _loadUsers());
+  }
+
+  void _showMessage(String message, {Color? backgroundColor}) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(message), backgroundColor: backgroundColor),
+    );
+  }
+
+  Future<void> _logout(BuildContext context) async {
+    await authService.revoke();
+    if (context.mounted) {
+      Navigator.pushAndRemoveUntil(
+        context,
+        MaterialPageRoute(builder: (context) => const WelcomeScreen()),
+        (route) => false,
+      );
+    }
+  }
+
+  Future<void> _createUser() async {
+    if (_newEmailController.text.trim().isEmpty ||
+        _newPasswordController.text.isEmpty) {
+      _showMessage('Введите email и пароль');
+      return;
+    }
+
+    try {
+      await authService.createAdminUser(
+        email: _newEmailController.text.trim(),
+        password: _newPasswordController.text,
+        role: _newRole,
+      );
+      _newEmailController.clear();
+      _newPasswordController.clear();
+      _showMessage('Пользователь создан', backgroundColor: Colors.green);
+      _reloadUsers();
+    } catch (e) {
+      _showMessage('Ошибка создания: ${userFacingError(e)}');
+    }
+  }
+
+  Future<void> _updateRole(AdminUser user, String role) async {
+    try {
+      await authService.updateAdminUserRole(user.id, role);
+      _showMessage('Роль обновлена', backgroundColor: Colors.green);
+      _reloadUsers();
+    } catch (e) {
+      _showMessage('Ошибка роли: ${userFacingError(e)}');
+    }
+  }
+
+  Future<void> _updateActive(AdminUser user, bool isActive) async {
+    try {
+      await authService.updateAdminUserActive(user.id, isActive);
+      _showMessage('Активность обновлена', backgroundColor: Colors.green);
+      _reloadUsers();
+    } catch (e) {
+      _showMessage('Ошибка активности: ${userFacingError(e)}');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Админ-панель'),
+        actions: [
+          IconButton(
+            tooltip: 'Начать отметку',
+            onPressed: () => Navigator.push(
+              context,
+              MaterialPageRoute(builder: (context) => const TeacherDashboard()),
+            ),
+            icon: const Icon(Icons.nfc),
           ),
-          drawer: Drawer(
-            child: ListView(
-              padding: EdgeInsets.zero,
+          IconButton(
+            onPressed: () => _logout(context),
+            icon: const Icon(Icons.logout),
+          ),
+        ],
+      ),
+      body: RefreshIndicator(
+        onRefresh: () async => _reloadUsers(),
+        child: ListView(
+          padding: const EdgeInsets.all(16),
+          children: [
+            Text('Создать пользователя',
+                style: Theme.of(context).textTheme.titleMedium),
+            const SizedBox(height: 8),
+            TextField(
+              controller: _newEmailController,
+              decoration: const InputDecoration(labelText: 'Email'),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: _newPasswordController,
+              obscureText: true,
+              decoration: const InputDecoration(labelText: 'Пароль'),
+            ),
+            const SizedBox(height: 8),
+            DropdownButtonFormField<String>(
+              value: _newRole,
+              decoration: const InputDecoration(labelText: 'Роль'),
+              items: const [
+                DropdownMenuItem(value: 'teacher', child: Text('teacher')),
+                DropdownMenuItem(value: 'admin', child: Text('admin')),
+              ],
+              onChanged: (value) =>
+                  setState(() => _newRole = value ?? 'teacher'),
+            ),
+            const SizedBox(height: 8),
+            FilledButton.icon(
+              onPressed: _createUser,
+              icon: const Icon(Icons.person_add),
+              label: const Text('Создать'),
+            ),
+            const Divider(height: 32),
+            Text('Пользователи',
+                style: Theme.of(context).textTheme.titleMedium),
+            const SizedBox(height: 8),
+            Row(
               children: [
-                DrawerHeader(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisAlignment: MainAxisAlignment.end,
-                    children: [
-                      Text(fio, style: Theme.of(context).textTheme.titleLarge),
-                      Text(subject),
+                Expanded(
+                  child: TextField(
+                    controller: _emailFilterController,
+                    decoration:
+                        const InputDecoration(labelText: 'Email фильтр'),
+                    onSubmitted: (_) => _reloadUsers(),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: DropdownButtonFormField<String>(
+                    value: _roleFilter,
+                    decoration: const InputDecoration(labelText: 'Роль'),
+                    items: const [
+                      DropdownMenuItem(value: '', child: Text('Все')),
+                      DropdownMenuItem(
+                          value: 'student', child: Text('student')),
+                      DropdownMenuItem(
+                          value: 'teacher', child: Text('teacher')),
+                      DropdownMenuItem(value: 'admin', child: Text('admin')),
                     ],
-                  ),
-                ),
-                Tooltip(
-                  message: 'Заполнить расписание предмета по неделям',
-                  child: ListTile(
-                    leading: const Icon(Icons.edit_calendar),
-                    title: const Text('Расписание'),
-                    onTap: () {
-                      Navigator.pop(context);
-                      Navigator.push(
-                        context,
-                        MaterialPageRoute(
-                          builder: (context) => TeacherScheduleScreen(
-                            teacherId: uid,
-                            subject: subject,
-                            courses: courses,
-                          ),
-                        ),
-                      );
+                    onChanged: (value) {
+                      setState(() => _roleFilter = value ?? '');
+                      _reloadUsers();
                     },
                   ),
                 ),
-                Tooltip(
-                  message: 'Посмотреть пропуски по предмету за день недели',
-                  child: ListTile(
-                    leading: const Icon(Icons.fact_check),
-                    title: const Text('Пропуски'),
-                    onTap: () {
-                      Navigator.pop(context);
-                      Navigator.push(
-                        context,
-                        MaterialPageRoute(
-                          builder: (context) => TeacherAbsencesScreen(
-                            teacherId: uid,
-                            subject: subject,
-                            courses: courses,
-                          ),
-                        ),
-                      );
-                    },
-                  ),
+                IconButton(
+                  onPressed: _reloadUsers,
+                  icon: const Icon(Icons.search),
                 ),
               ],
             ),
-          ),
-          body: Padding(
-            padding: const EdgeInsets.all(20),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(fio, style: Theme.of(context).textTheme.headlineSmall),
-                const SizedBox(height: 8),
-                Text('Предмет: $subject'),
-                Text('Курсы: ${courses.join(', ')}'),
-                const SizedBox(height: 24),
-                const Text('Откройте меню слева, чтобы перейти к функциям.'),
-              ],
+            FutureBuilder<List<AdminUser>>(
+              future: _usersFuture,
+              builder: (context, snapshot) {
+                if (snapshot.connectionState != ConnectionState.done) {
+                  return const Padding(
+                    padding: EdgeInsets.all(32),
+                    child: Center(child: CircularProgressIndicator()),
+                  );
+                }
+                if (snapshot.hasError) {
+                  return Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: Text('Ошибка: ${userFacingError(snapshot.error!)}'),
+                  );
+                }
+                final users = snapshot.data ?? const [];
+                if (users.isEmpty) {
+                  return const Padding(
+                    padding: EdgeInsets.all(24),
+                    child: Center(child: Text('Пользователи не найдены')),
+                  );
+                }
+                return Column(
+                  children: users.map(
+                    (user) {
+                      final roleValue =
+                          ['student', 'teacher', 'admin'].contains(user.role)
+                              ? user.role
+                              : 'teacher';
+                      final canEditRole = user.role != 'student';
+
+                      return ListTile(
+                        leading: const Icon(Icons.person),
+                        title: Text(user.email),
+                        subtitle: Text('ID: ${user.id} | Роль: ${user.role}'),
+                        trailing: Wrap(
+                          spacing: 8,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            DropdownButton<String>(
+                              value: roleValue,
+                              items: const [
+                                DropdownMenuItem(
+                                    value: 'student', child: Text('student')),
+                                DropdownMenuItem(
+                                    value: 'teacher', child: Text('teacher')),
+                                DropdownMenuItem(
+                                    value: 'admin', child: Text('admin')),
+                              ],
+                              onChanged: canEditRole
+                                  ? (role) {
+                                      if (role != null &&
+                                          role != 'student' &&
+                                          role != user.role) {
+                                        _updateRole(user, role);
+                                      }
+                                    }
+                                  : null,
+                            ),
+                            Switch(
+                              value: user.isActive,
+                              onChanged: (value) => _updateActive(user, value),
+                            ),
+                          ],
+                        ),
+                      );
+                    },
+                  ).toList(),
+                );
+              },
             ),
-          ),
-        );
-      },
+          ],
+        ),
+      ),
     );
   }
 }
@@ -1878,35 +3711,48 @@ class _InspectorScanScreenState extends State<InspectorScanScreen> {
       _lastStatus = 'Сканер запущен. Поднесите карту...';
     });
 
-    NfcManager.instance.startSession(
-      pollingOptions: {
-        NfcPollingOption.iso14443,
-        NfcPollingOption.iso15693,
-      },
-      onDiscovered: (tag) async {
-        if (_isProcessing) return;
-        _isProcessing = true;
+    await stopNfcQuietly();
+    try {
+      await NfcManager.instance.startSession(
+        pollingOptions: {
+          NfcPollingOption.iso14443,
+          NfcPollingOption.iso15693,
+        },
+        onDiscovered: (tag) async {
+          if (_isProcessing) return;
+          _isProcessing = true;
 
-        final cardId = extractNfcId(tag);
-        if (cardId == null) {
-          _showMessage('Не удалось прочитать карту');
+          final cardId = extractNfcId(tag);
+          if (cardId == null) {
+            _showMessage('Не удалось прочитать карту');
+            _isProcessing = false;
+            return;
+          }
+
+          await _handleCard(cardId);
+          await Future.delayed(const Duration(seconds: 2));
+          if (mounted && _isScanning) {
+            setState(() => _lastStatus = 'Готов к следующей карте');
+          }
           _isProcessing = false;
-          return;
-        }
-
-        await _handleCard(cardId);
-        await Future.delayed(const Duration(seconds: 2));
-        if (mounted && _isScanning) {
-          setState(() => _lastStatus = 'Готов к следующей карте');
-        }
-        _isProcessing = false;
-      },
-      onError: (e) async => _showMessage('Ошибка NFC: $e'),
-    );
+        },
+        onError: (e) async {
+          if (mounted) {
+            setState(() => _isScanning = false);
+            _showMessage(userFacingNfcError(e));
+          }
+        },
+      );
+    } catch (e) {
+      if (mounted) {
+        setState(() => _isScanning = false);
+        _showMessage(userFacingNfcError(e));
+      }
+    }
   }
 
   Future<void> _stopScanner() async {
-    await NfcManager.instance.stopSession();
+    await stopNfcQuietly();
     if (mounted) {
       setState(() {
         _isScanning = false;
@@ -2072,7 +3918,7 @@ class _InspectorScanScreenState extends State<InspectorScanScreen> {
 
   @override
   void dispose() {
-    NfcManager.instance.stopSession();
+    stopNfcQuietly();
     super.dispose();
   }
 
